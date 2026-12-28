@@ -1,0 +1,39 @@
+# Raw data and archives never go to git
+/Dataset/
+/data/
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.txz
+*.zip
+
+# Experiment outputs (they live on Google Drive; local copies under results/)
+/runs/
+/results/
+*.pt
+*.pth
+*.npz
+
+# Third-party method code cloned at run time
+third_party/
+
+# Python / notebooks
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+build/
+dist/
+.ruff_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Manuscript and working notes stay local
+/paper/
+/docs/
