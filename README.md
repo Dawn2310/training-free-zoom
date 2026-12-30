@@ -12,15 +12,15 @@
 
 </div>
 
-In the full image, a small defect covers only a few patches of a zero-shot anomaly detector's feature grid. **Top-4** spends four extra views where they matter: it reads the frozen detector's own full-image anomaly map, selects four windows, re-encodes them with the same detector and fuses the results. It needs no training, no labels and no second model.
+In the full image, a small defect covers only a few patches of a zero-shot anomaly detector's feature grid. **Top-4** spends four extra views on selected regions: it reads the frozen detector's own full-image anomaly map, selects four windows, re-encodes them with the same detector and fuses the results. It needs no training, no labels and no second model.
 
 ![Overview of Top-4 zooming](assets/method.png)
 
 ## Highlights
 
 - **Better localization of small defects.** Top-4 raises small-defect sIoU by 4.28 to 10.62 points over the full view, for two detectors on three datasets.
-- **Location matters, not only the number of views.** Top-4 beats random and grid selection of the same number of windows in all six detector–dataset pairs.
-- **Most of the gain does not need extra image detail.** Crops shrunk to about the sampling density of the full view keep 84–98% of it.
+- **Location matters, not only the number of views.** Top-4 beats random and grid selection of the same number of windows in all six detector–dataset pairs. Four fixed central windows are a much stronger control: they [come close to Top-4 or beat it](#fixed-central-windows).
+- **Most of the gain does not need extra image detail.** Crops shrunk to about the sampling density of the full view keep 84–98% of it. Lighter smoothing of the crops explains less than half.
 - **The limits are measured too.** Large defects do not benefit, and the effect on standard aggregate metrics is mixed. See [Limits](#limits).
 
 ## Method
@@ -56,13 +56,26 @@ MVTec AD and VisA exclude the six pilot categories used to make design decisions
 <em>sIoU by defect size: XS &lt; 0.1% ≤ S &lt; 0.5% ≤ M &lt; 2% ≤ L of the image area.</em>
 </div>
 
+### Fixed central windows
+
+An exploratory check replaced the selected windows by the four windows in the middle of the lattice, whatever the image shows (Center-4). Random-4 is the mean over five seeds here.
+
+| Detector | Dataset | Random-4 | Center-4 | Top-4 | Top-4 − Center-4 |
+|---|---|---:|---:|---:|---:|
+| AnomalyCLIP | MVTec AD | 18.92 | 21.00 | 22.56 | +1.56 [−0.06, 3.13] |
+| AnomalyCLIP | VisA | 9.58 | 13.10 | 11.77 | −1.33 [−1.93, −0.74] |
+| AnomalyCLIP | MPDD | 18.06 | 21.44 | 21.19 | −0.25 [−1.22, 0.85] |
+| VisualAD | MPDD | 21.54 | 27.00 | 26.32 | −0.68 [−2.21, 0.99] |
+
+Center-4 was better on VisA and not clearly different elsewhere. If your products are always centered in the frame, compare both. Center-4 was not run for VisualAD on MVTec AD or VisA.
+
 ### Limits
 
-- **Cost.** Top-4 runs the detector five times per image and takes 4.3 to 4.9 times the full-view latency on a T4.
-- **Large defects.** On MPDD, large-defect sIoU fell by 6.17 points (AnomalyCLIP) and 2.73 points (VisualAD), measured on the one eligible category.
-- **Larger full view.** Against a full view enlarged to a comparable latency (AnomalyCLIP only), the advantage was statistically supported only on VisA.
+- **Cost.** Top-4 runs the detector five times per image and takes 4.3 to 5.3 times the full-view latency on a T4.
+- **Large defects.** Large-defect sIoU fell on MPDD with AnomalyCLIP (6.17 points) and on all three datasets with VisualAD (2.73 to 4.96 points). On MPDD, only one category was eligible.
+- **Larger full view.** Against a full view enlarged to a comparable latency (AnomalyCLIP only), the advantage was statistically supported only on VisA. At a 5% false-positive rate, the larger full view was better on MVTec AD and VisA.
 - **Aggregate metrics.** AUPRO rose in five of six pairs, pixel AP in four and pixel AUROC in one. The method does not claim state-of-the-art aggregate scores.
-- **Development data.** The zoom parameters came from an exploratory study on VisA categories. MPDD is the only held-out dataset.
+- **Development data.** The zoom parameters came from an exploratory study on VisA categories. A crop weight of 8 instead of 4 localizes small defects better and large ones worse. MPDD is the only held-out dataset.
 
 ## Quick start
 
@@ -139,6 +152,7 @@ MyDrive/sdzs/
 | [`07_visualad`](notebooks/07_visualad.ipynb) | T4 | Replication with VisualAD |
 | [`08_paper_figures`](notebooks/08_paper_figures.ipynb) | CPU | Per-category gains and figures |
 | [`09_standard_table`](notebooks/09_standard_table.ipynb) | T4 | Standard metrics next to published results |
+| [`10_robustness`](notebooks/10_robustness.ipynb) | T4 | Smoothing, false-positive rate, fusion weight and window-choice checks |
 
 The text in most notebooks is in Vietnamese. The official code and checkpoints of [AnomalyCLIP](https://github.com/zqhang/AnomalyCLIP) and [VisualAD](https://github.com/7HHHHH/VisualAD) are downloaded at a pinned commit when a run starts; they are not part of this repository.
 
@@ -153,9 +167,10 @@ Comments that cite a "protocol section" refer to the internal study protocol.
 |---|---|
 | `full@0`, `topk@4`, `random@4`, `grid@4`, `all@16` | Full image, Top-4, random-4, grid-4, All-16 |
 | `topk_low@4`, `random_low@4` | Top-4-low, random-4-low |
-| `quad@4`, `detail@4`, `explore@4`, `fullhr@0` | Quad-4, 3+1, 3+random, Full-HR |
+| `quad@4`, `detail@4`, `explore@4`, `fullhr@0` | Quad-4, 3+detail, 3+random, Full-HR |
 | H5, H7, H9 | H1, H2, H3 |
-| H11, H12, H13, H14 | D > 0, I > 0, 3+1 against Top-4 and 3+random, Top-4 against Full-HR |
+| H11, H12, H13, H14 | D > 0, I > 0, 3+detail against Top-4 and 3+random, Top-4 against Full-HR |
+| `center`, `topk_wide`, `full_fine` (`robustness.py`) | Center-4, Top-4-wide, full image with the smoothing of a crop |
 
 </details>
 
@@ -173,7 +188,8 @@ src/sdzs/
 ├── hypotheses.py      bootstrap intervals and Holm-corrected tests
 ├── final_round.py     controls and the MPDD validation
 ├── visualad_round.py  replication with VisualAD
-└── standard_table.py  comparison with published results
+├── standard_table.py  comparison with published results
+└── robustness.py      checks of smoothing, thresholds, fusion weight and window choice
 notebooks/             Colab notebooks
 tests/                 CPU tests
 ```

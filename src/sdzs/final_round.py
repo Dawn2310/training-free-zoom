@@ -165,15 +165,15 @@ def _timed(cfg: Config, store: ImageStore, device: torch.device, method: str,
         del adapter
 
 
-def sweep_sizes(target: float, time_size: Callable[[int], pd.DataFrame | None]
-                ) -> tuple[int | None, str, list[pd.DataFrame]]:
+def sweep_sizes(target: float, time_size: Callable[[int], pd.DataFrame | None],
+                sizes: tuple[int, ...] = HIRES_SIZES) -> tuple[int | None, str, list[pd.DataFrame]]:
     """Largest candidate whose median latency stays within ``target`` (protocol 14.2).
 
     Candidates are timed in increasing order; the sweep stops at the first one slower than
     the target or out of memory (``time_size`` returns None).
     """
     chosen, tables = None, []
-    for size in HIRES_SIZES:
+    for size in sizes:
         table = time_size(size)
         if table is None:
             return chosen, f"out of memory at {size} px", tables
@@ -182,6 +182,29 @@ def sweep_sizes(target: float, time_size: Callable[[int], pd.DataFrame | None]
             return chosen, f"{size} px is slower than topk@4", tables
         chosen = size
     return chosen, "every candidate is within the target", tables
+
+
+def matched_size(cfg: Config, sizes: tuple[int, ...] = HIRES_SIZES) -> tuple[pd.DataFrame, int | None, str]:
+    """Time ``topk@4`` and the full view at ``sizes`` on the pilot images: timings, chosen size, why it stopped."""
+    device = default_device()
+    if device.type != "cuda":
+        raise RuntimeError("The matched-latency size is measured on the GPU (protocol 14.2)")
+    frame = pd.concat([dataset_frame(cfg, dataset, names) for dataset, names in PILOT.items()], ignore_index=True)
+    stage_prepared(cfg, list(PILOT))
+    store = ImageStore(frame, cfg.paths.prepared_local)
+    reference = _timed(stage_config(cfg, "mechanism"), store, device, METHOD, [("topk", 4)])
+    _free()
+
+    def time_size(size: int) -> pd.DataFrame | None:
+        try:
+            timing = _timed(stage_config(cfg, "mechanism", size=size), store, device, HIRES, [("topk", 0)])
+        except torch.cuda.OutOfMemoryError:
+            timing = None
+        _free()  # after the handler: the traceback no longer holds the model
+        return timing
+
+    chosen, stopped, tables = sweep_sizes(float(reference["seconds"].median()), time_size, sizes)
+    return pd.concat([reference, *tables], ignore_index=True), chosen, stopped
 
 
 def hires_size(cfg: Config, deadline: float | None) -> dict | None:
@@ -196,29 +219,11 @@ def hires_size(cfg: Config, deadline: float | None) -> dict | None:
     if deadline is not None and time.time() + SWEEP_MINUTES * 60 > deadline:
         get_logger().warning("Not enough time left to choose the input size: run again")
         return None
-    device = default_device()
-    if device.type != "cuda":
-        raise RuntimeError("The matched-latency size is measured on the GPU (protocol 14.2)")
-    frame = pd.concat([dataset_frame(cfg, dataset, names) for dataset, names in PILOT.items()], ignore_index=True)
-    stage_prepared(cfg, list(PILOT))
-    store = ImageStore(frame, cfg.paths.prepared_local)
-    reference = _timed(stage_config(cfg, "mechanism"), store, device, METHOD, [("topk", 4)])
-    _free()
-    target = float(reference["seconds"].median())
-
-    def time_size(size: int) -> pd.DataFrame | None:
-        try:
-            timing = _timed(stage_config(cfg, "mechanism", size=size), store, device, HIRES, [("topk", 0)])
-        except torch.cuda.OutOfMemoryError:
-            timing = None
-        _free()  # after the handler: the traceback no longer holds the model
-        return timing
-
-    chosen, stopped, tables = sweep_sizes(target, time_size)
-    table = pd.concat([reference, *tables], ignore_index=True)
+    table, chosen, stopped = matched_size(cfg)
     root.mkdir(parents=True, exist_ok=True)
     table.to_csv(root / "hires_latency.csv", index=False)
     by_size = table.groupby("size")
+    target = float(table.loc[table["config"] == TOPK, "seconds"].median())
     result = {"protocol": "14.2", "gpu": gpu_kind(), "images": int(table["image_id"].nunique()),
               "topk_p50_s": target, "chosen": chosen, "stopped": stopped, "candidates": list(HIRES_SIZES),
               "p50_s": {str(s): float(v) for s, v in by_size["seconds"].median().items()},

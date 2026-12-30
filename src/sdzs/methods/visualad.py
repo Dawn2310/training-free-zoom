@@ -59,6 +59,7 @@ class VisualADAdapter(GridAdapter):
     score_space = "logit"  # signed cosine differences, summed across four layers
     input_size = 518
     feature_grid = 37
+    sigma = 4.0  # Gaussian of the map; the fingerprint states the released value
 
     def fingerprint(self) -> dict:
         return {**super().fingerprint(), "commit": COMMIT, "backbone": BACKBONE, "checkpoints": CHECKSUMS,
@@ -124,7 +125,7 @@ class VisualADAdapter(GridAdapter):
     def _square_maps(self, grids: torch.Tensor) -> torch.Tensor:
         maps = F.interpolate(grids[:, None], size=(self.input_size, self.input_size),
                              mode="bilinear", align_corners=False)[:, 0]
-        return gaussian_blur(maps, 4.0)
+        return gaussian_blur(maps, self.sigma)
 
     @torch.inference_mode()
     def encode(self, images: list[torch.Tensor], regions: list[Region]) -> tuple[torch.Tensor, torch.Tensor]:
