@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sdzs"
-version = "0.7.5"
+version = "0.7.6"
 description = "Training-free zooming for small defect localization in zero-shot industrial inspection"
 readme = "README.md"
 requires-python = ">=3.10"

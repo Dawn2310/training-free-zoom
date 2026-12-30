@@ -19,7 +19,7 @@ In the full image, a small defect covers only a few patches of a zero-shot anoma
 ## Highlights
 
 - **Better localization of small defects.** Top-4 raises small-defect sIoU by 4.28 to 10.62 points over the full view, for two detectors on three datasets.
-- **Location matters, not only the number of views.** Top-4 beats random and grid selection of the same number of windows in all six detector–dataset pairs. Four fixed central windows are a much stronger control: they [come close to Top-4 or beat it](#fixed-central-windows).
+- **Location matters, not only the number of views.** Top-4 beats random and grid selection of the same number of windows in all six detector–dataset pairs. Four fixed central windows are a much stronger control: they match or beat Top-4 on the original images and [lose to it on off-center ones](#where-to-place-the-four-windows).
 - **Most of the gain does not need extra image detail.** Crops shrunk to about the sampling density of the full view keep 84–98% of it. Lighter smoothing of the crops explains less than half.
 - **The limits are measured too.** Large defects do not benefit, and the effect on standard aggregate metrics is mixed. See [Limits](#limits).
 
@@ -56,23 +56,25 @@ MVTec AD and VisA exclude the six pilot categories used to make design decisions
 <em>sIoU by defect size: XS &lt; 0.1% ≤ S &lt; 0.5% ≤ M &lt; 2% ≤ L of the image area.</em>
 </div>
 
-### Fixed central windows
+### Where to place the four windows
 
-An exploratory check replaced the selected windows by the four windows in the middle of the lattice, whatever the image shows (Center-4). Random-4 is the mean over five seeds here.
+Two exploratory policies use the same overlapping 2 × 2 block of windows. Center-4 keeps it in the middle of every image. Block-4 moves it to where the anomaly map is highest.
 
-| Detector | Dataset | Random-4 | Center-4 | Top-4 | Top-4 − Center-4 |
-|---|---|---:|---:|---:|---:|
-| AnomalyCLIP | MVTec AD | 18.92 | 21.00 | 22.56 | +1.56 [−0.06, 3.13] |
-| AnomalyCLIP | VisA | 9.58 | 13.10 | 11.77 | −1.33 [−1.93, −0.74] |
-| AnomalyCLIP | MPDD | 18.06 | 21.44 | 21.19 | −0.25 [−1.22, 0.85] |
-| VisualAD | MPDD | 21.54 | 27.00 | 26.32 | −0.68 [−2.21, 0.99] |
+| Detector | Dataset | Center-4 | Block-4 | Top-4 | Block-4 − Center-4 | Block-4 − Top-4 |
+|---|---|---:|---:|---:|---:|---:|
+| AnomalyCLIP | MVTec AD | 21.00 | 24.90 | 22.56 | +3.89 [2.12, 5.47] | +2.33 [0.68, 3.92] |
+| AnomalyCLIP | VisA | 13.10 | 13.09 | 11.77 | −0.02 [−0.50, 0.48] | +1.31 [0.80, 1.84] |
+| AnomalyCLIP | MPDD | 21.44 | 22.79 | 21.19 | +1.35 [0.32, 2.45] | +1.60 [0.49, 2.62] |
+| VisualAD | MVTec AD | 23.60 | 27.16 | 24.55 | +3.57 [2.28, 5.20] | +2.61 [1.29, 4.11] |
+| VisualAD | VisA | 14.17 | 15.09 | 14.06 | +0.92 [0.59, 1.27] | +1.03 [0.54, 1.51] |
+| VisualAD | MPDD | 27.00 | 26.32 | 26.32 | −0.68 [−1.95, 0.52] | −0.00 [−1.79, 1.54] |
 
-Center-4 was better on VisA and not clearly different elsewhere. If your products are always centered in the frame, compare both. Center-4 was not run for VisualAD on MVTec AD or VisA.
+On images cut so that the product is off-center, Top-4 beat Center-4 in all four pairs tested (by 2.25 to 2.97 points), and Block-4 did too (by 3.01 to 6.36). Block-4 lowered large-defect sIoU on MPDD by about 2 points more than Top-4. These comparisons were designed after the main results and are not corrected for multiple comparisons.
 
 ### Limits
 
 - **Cost.** Top-4 runs the detector five times per image and takes 4.3 to 5.3 times the full-view latency on a T4.
-- **Large defects.** Large-defect sIoU fell on MPDD with AnomalyCLIP (6.17 points) and on all three datasets with VisualAD (2.73 to 4.96 points). On MPDD, only one category was eligible.
+- **Large defects.** Large-defect sIoU fell on MPDD with AnomalyCLIP (6.17 points) and on all three datasets with VisualAD (2.73 to 4.96 points). On MPDD, only one category was eligible. A gate that cancels the zoom when the full view already predicts a large region removed most of this loss, except for VisualAD on MVTec AD, where about half remained.
 - **Larger full view.** Against a full view enlarged to a comparable latency (AnomalyCLIP only), the advantage was statistically supported only on VisA. At a 5% false-positive rate, the larger full view was better on MVTec AD and VisA.
 - **Aggregate metrics.** AUPRO rose in five of six pairs, pixel AP in four and pixel AUROC in one. The method does not claim state-of-the-art aggregate scores.
 - **Development data.** The zoom parameters came from an exploratory study on VisA categories. A crop weight of 8 instead of 4 localizes small defects better and large ones worse. MPDD is the only held-out dataset.
@@ -153,6 +155,7 @@ MyDrive/sdzs/
 | [`08_paper_figures`](notebooks/08_paper_figures.ipynb) | CPU | Per-category gains and figures |
 | [`09_standard_table`](notebooks/09_standard_table.ipynb) | T4 | Standard metrics next to published results |
 | [`10_robustness`](notebooks/10_robustness.ipynb) | T4 | Smoothing, false-positive rate, fusion weight and window-choice checks |
+| [`11_extensions`](notebooks/11_extensions.ipynb) | T4 | Defect positions, block placement, gated zoom, off-center images |
 
 The text in most notebooks is in Vietnamese. The official code and checkpoints of [AnomalyCLIP](https://github.com/zqhang/AnomalyCLIP) and [VisualAD](https://github.com/7HHHHH/VisualAD) are downloaded at a pinned commit when a run starts; they are not part of this repository.
 
@@ -189,7 +192,10 @@ src/sdzs/
 ├── final_round.py     controls and the MPDD validation
 ├── visualad_round.py  replication with VisualAD
 ├── standard_table.py  comparison with published results
-└── robustness.py      checks of smoothing, thresholds, fusion weight and window choice
+├── robustness.py      checks of smoothing, thresholds, fusion weight and window choice
+├── placement.py       defect positions, fixed and map-based blocks of windows
+├── gating.py          zoom only where the full view asks for it
+└── offcenter.py       the policies on images cut off-center
 notebooks/             Colab notebooks
 tests/                 CPU tests
 ```

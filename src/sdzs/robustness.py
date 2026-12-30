@@ -22,7 +22,7 @@ import contextlib
 import json
 import time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -59,7 +59,9 @@ MAGNIFICATION = 1 + (ZOOM.grid - 1) * (1 - ZOOM.overlap)  # image side / window 
 SIGMA = 4.0  # both detectors, in pixels of their square input
 INPUT_SIDE = 518
 FINE, WIDE = SIGMA / MAGNIFICATION, SIGMA * MAGNIFICATION
-CENTRAL = (5, 6, 9, 10)  # their pairwise IoU (0.18) exceeds the limit of the other policies
+BLOCKS = tuple((w, w + 1, w + ZOOM.grid, w + ZOOM.grid + 1)  # 2 x 2 neighbours; their IoU (0.18) exceeds the limit
+               for w in range(ZOOM.grid * (ZOOM.grid - 1)) if w % ZOOM.grid < ZOOM.grid - 1)
+CENTRAL = BLOCKS[len(BLOCKS) // 2]
 FPRS = (0.001, 0.005, 0.01, 0.02, 0.05)
 SENSITIVITY = ("full", "topk", "random", "low")  # evaluated at every rate, like the full view at larger sizes
 REPLAY_TOLERANCE = 0.005  # sIoU of one category against the stored run
@@ -69,7 +71,7 @@ REPLAY_TOLERANCE = 0.005  # sIoU of one category against the stored run
 class Variant:
     """One way to build a map from saved grids; the defaults are the locked settings."""
 
-    policy: str = "topk"  # full, center or a policy of :mod:`sdzs.zoom`
+    policy: str = "topk"  # full, center, block or a policy of :mod:`sdzs.zoom`
     base_sigma: float = SIGMA  # blur of a map used alone; windows are always chosen and fused on the locked one
     crop_sigma: float = SIGMA
     lam: float = ZOOM.lam
@@ -102,8 +104,10 @@ class Job:
     method: str  # key of the adapter options in ``settings``
     settings: Config
     variants: dict[str, Variant]
-    stored: Path  # evaluation folder that the replay must reproduce
+    stored: Path | None  # evaluation folder that the replay must reproduce; None when there is none
     stored_names: dict[str, str]  # variant -> its configuration in that folder
+    live: bool = False  # encode the views that were never saved, and save them
+    categories: tuple[str, ...] | None = None  # default: the test categories of the dataset
 
 
 # --------------------------------------------------------------------------- maps
@@ -120,6 +124,11 @@ def smoothing(adapter: SavedAdapter, sigma: float) -> Iterator[None]:
         method.sigma = locked
 
 
+def best_block(scores: torch.Tensor) -> tuple[int, ...]:
+    """The 2 x 2 block of neighbouring windows with the highest total score; the first one wins ties."""
+    return max(BLOCKS, key=lambda block: float(scores[list(block)].sum()))
+
+
 class Replay:
     """The map of every variant for one image."""
 
@@ -127,6 +136,7 @@ class Replay:
         self.adapter, self.variants = adapter, variants
         self.zoomed = {name: variant for name, variant in variants.items() if variant.policy != "full"}
         self.layouts: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, list[int]]] = {}
+        self.encodes: dict[str, int] = {}  # encoder passes of every variant for the latest image
 
     def _windows(self, base: torch.Tensor, image_id: str) -> tuple[torch.Tensor, dict[str, tuple[int, ...]]]:
         size, n = tuple(base.shape), ZOOM.grid ** 2
@@ -136,12 +146,19 @@ class Replay:
         boxes, iou, spread = self.layouts[size]
         scores = {frac: window_scores(base, boxes[:n], frac).cpu() for frac in {v.frac for v in self.zoomed.values()}}
         index = zlib.crc32(image_id.encode())
-        return boxes, {name: CENTRAL if v.policy == "center" else select(
-            v.policy, BUDGET, scores=scores[v.frac], iou=iou, iou_limit=ZOOM.iou_limit, grid=spread,
-            random_order=random_order(n, v.seed, index))[0] for name, v in self.zoomed.items()}
+
+        def choose(v: Variant) -> tuple[int, ...]:
+            if v.policy == "center":
+                return CENTRAL
+            if v.policy == "block":
+                return best_block(scores[v.frac])
+            return select(v.policy, BUDGET, scores=scores[v.frac], iou=iou, iou_limit=ZOOM.iou_limit, grid=spread,
+                          random_order=random_order(n, v.seed, index))[0]
+
+        return boxes, {name: choose(v) for name, v in self.zoomed.items()}
 
     def maps(self, image: torch.Tensor, image_id: str) -> Iterator[tuple[str, torch.Tensor]]:
-        """``image`` gives the size only: a view that was never encoded raises an error."""
+        """With a read-only adapter ``image`` gives the size only, and a view that was never encoded raises an error."""
         self.adapter.set_image(image_id)
         bases = {}
         for sigma in {SIGMA, *(v.base_sigma for v in self.variants.values())}:
@@ -154,6 +171,7 @@ class Replay:
                 needed = sorted({w for name, v in self.zoomed.items() if v.crop_sigma == sigma for w in windows[name]})
                 with smoothing(self.adapter, sigma):
                     views[sigma] = encode_windows(self.adapter, image, bases[SIGMA], boxes, needed, ZOOM, EV.prob_eps)
+        self.encodes = {name: 1 + len(windows.get(name, ())) for name in self.variants}
         for name, variant in self.variants.items():
             if name in windows:
                 yield name, fuse(views[variant.crop_sigma], windows[name], variant.lam)
@@ -194,7 +212,8 @@ def replay_category(replay: Replay, store: ImageStore, indices: list[int], devic
             hists[name].update(fused.reshape(-1), labels, sizes, of_region, standard, standard_sizes)
             scores.append({"image_id": image_id, "config": name,
                            "image_label": int(store.frame.at[sample["index"], "image_label"]),
-                           "image_score": float(topk_mean(fused, EV.image_score_frac))})
+                           "image_score": float(topk_mean(fused, EV.image_score_frac)),
+                           "encodes": replay.encodes[name]})
     states = {name: hist.state() for name, hist in hists.items()}
     thresholds = {name: {fpr: threshold_at_fpr(state, fpr) for fpr in rates(name)} for name, state in states.items()}
 
@@ -228,8 +247,11 @@ def replay_error(regions: pd.DataFrame, stored: pd.DataFrame, names: dict[str, s
 
 
 def run_job(job: Job, adapter: SavedAdapter, store: ImageStore, folder: Path, device: torch.device,
-            deadline: float | None = None) -> bool:
-    """Replay every category of ``store``; finished ones are skipped, False when the deadline stops it."""
+            deadline: float | None = None, make: Callable[..., Replay] | None = None) -> bool:
+    """Replay every category of ``store``; finished ones are skipped, False when the deadline stops it.
+
+    ``make`` builds the replay of a category from ``(adapter, variants, store, indices, device, workers)``.
+    """
     frame, log = store.frame, get_logger()
     names = list(dict.fromkeys(frame["category"]))
     folder.mkdir(parents=True, exist_ok=True)
@@ -239,7 +261,7 @@ def run_job(job: Job, adapter: SavedAdapter, store: ImageStore, folder: Path, de
     hashes = {name: _data_hash(frame[frame["category"] == name]) for name in names}
     _check_saved(folder, fingerprint, hashes)
     todo = [name for name in names if not (folder / f"{name}.json").exists()]
-    stored = read_table(job.stored / "localization.csv") if todo else None
+    stored = read_table(job.stored / "localization.csv") if todo and job.stored else None
     workers = resolve_workers(job.settings.data.num_workers)
     for name in todo:
         indices = frame.index[frame["category"] == name].tolist()
@@ -248,8 +270,12 @@ def run_job(job: Job, adapter: SavedAdapter, store: ImageStore, folder: Path, de
             return False
         started = time.time()
         adapter.set_category(job.dataset, name)
-        regions, scores, states = replay_category(Replay(adapter, job.variants), store, indices, device, workers)
-        error = replay_error(regions, stored[stored["category"] == name], job.stored_names)
+        replay = (make(adapter, job.variants, store, indices, device, workers) if make
+                  else Replay(adapter, job.variants))
+        regions, scores, states = replay_category(replay, store, indices, device, workers)
+        adapter.flush()
+        error = (0.0 if stored is None
+                 else replay_error(regions, stored[stored["category"] == name], job.stored_names))
         if error > REPLAY_TOLERANCE:
             raise RuntimeError(f"{job.name}/{job.dataset}/{name}: sIoU differs from {job.stored} by {error:.4f}")
         regions.assign(category=name).to_csv(folder / f"{name}_regions.csv", index=False)
@@ -296,18 +322,22 @@ def hires_jobs(cfg: Config, size: int, runs: dict[str, str]) -> list[Job]:
             for dataset, run in runs.items()]
 
 
-def _folder(cfg: Config, job: Job) -> Path:
-    return cfg.paths.runs / OUT / "replay" / job.name / job.dataset
+def _folder(cfg: Config, job: Job, out: str = OUT) -> Path:
+    return cfg.paths.runs / out / "replay" / job.name / job.dataset
 
 
-def _run_jobs(cfg: Config, jobs: list[Job], deadline: float | None) -> bool:
+def _run_jobs(cfg: Config, jobs: list[Job], deadline: float | None, out: str = OUT,
+              make: Callable[..., Replay] | None = None) -> bool:
     device = default_device()
     for job in jobs:
-        frame = dataset_frame(cfg, job.dataset, _categories(cfg, job.dataset))
+        frame = dataset_frame(cfg, job.dataset, list(job.categories or ()) or _categories(cfg, job.dataset))
         stage_prepared(cfg, [job.dataset])
-        adapter = _saved(job.settings, job.method, device, read_only=True)
-        if not run_job(job, adapter, _MasksOnly(frame, cfg.paths.prepared_local), _folder(cfg, job), device, deadline):
+        adapter = _saved(job.settings, job.method, device, read_only=not job.live)
+        store = (ImageStore if job.live else _MasksOnly)(frame, cfg.paths.prepared_local)
+        if not run_job(job, adapter, store, _folder(cfg, job, out), device, deadline, make):
             return False
+        if job.live:
+            get_logger().info("%s/%s: %d views encoded in this session", job.name, job.dataset, adapter.encoded)
         _free()
     return True
 
@@ -397,6 +427,8 @@ def compare(regions: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                     pairs += [("topk", config), (config, "full")]
             if {"topk_wide", "low_wide"} <= set(siou):
                 pairs.append(("topk_wide", "low_wide"))
+            if {"block", "center"} <= set(siou):
+                pairs.append(("block", "center"))
             contrasts += [{**_row(size, f"{a} - {b}", siou[a] - siou[b]), "fpr": fpr} for a, b in pairs]
     return pd.DataFrame(levels), pd.DataFrame(contrasts).rename(columns={"hypothesis": "size"})
 
@@ -418,12 +450,12 @@ def standard_metrics(folder: Path, category: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build(cfg: Config, jobs: list[Job]) -> dict[str, pd.DataFrame]:
-    """Tables of the finished ``jobs`` in ``runs/robustness/``; the full view at other sizes joins its detector."""
-    root = cfg.paths.runs / OUT
+def build(cfg: Config, jobs: list[Job], out: str = OUT) -> dict[str, pd.DataFrame]:
+    """Tables of the finished ``jobs`` in ``runs/<out>/``; the full view at other sizes joins its detector."""
+    root = cfg.paths.runs / out
     parts: dict[str, list[pd.DataFrame]] = {"levels": [], "contrasts": [], "standard": []}
     for detector, dataset in dict.fromkeys((job.detector, job.dataset) for job in jobs):
-        folders = [_folder(cfg, job) for job in jobs if (job.detector, job.dataset) == (detector, dataset)]
+        folders = [_folder(cfg, job, out) for job in jobs if (job.detector, job.dataset) == (detector, dataset)]
         regions = pd.concat([read_table(path) for folder in folders for path in sorted(folder.glob("*_regions.csv"))],
                             ignore_index=True)
         levels, contrasts = compare(regions)
